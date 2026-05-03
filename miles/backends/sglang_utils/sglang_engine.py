@@ -548,6 +548,85 @@ class SGLangEngine(RayActor):
     # F1: RLix sleep/wake helpers
     # -------------------------------------------------------------------------
 
+    # -------------------------------------------------------------------------
+    # F5+F6: Receiver methods for RLix weight sync
+    # -------------------------------------------------------------------------
+
+    def setup_collective_group(
+        self,
+        group_name: str,
+        mode: str,
+        comm_plan: dict,
+        timeout_s: float = 60.0,
+    ) -> None:
+        """Join a dynamic NCCL group for one sync cycle (non-colocate path, F5+6)."""
+        return self._make_request(
+            "setup_collective_group",
+            {
+                "group_name": group_name,
+                "mode": mode,
+                "comm_plan": comm_plan,
+                "timeout_s": timeout_s,
+            },
+        )
+
+    def broadcast_parameter(
+        self,
+        group_name: str,
+        broadcast_local_ranks: list,
+        bucket_meta: dict,
+    ) -> None:
+        """Receive bucket via NCCL broadcast (non-colocate path, F5+6)."""
+        return self._make_request(
+            "broadcast_parameter",
+            {
+                "group_name": group_name,
+                "broadcast_local_ranks": broadcast_local_ranks,
+                "bucket_meta": bucket_meta,
+            },
+        )
+
+    def destroy_collective_group(self, group_name: str) -> None:
+        """Tear down dynamic NCCL group (with is_group_exist guard to skip colocate-only ranks)."""
+        return self._make_request("destroy_collective_group", {"group_name": group_name})
+
+    def update_weights_from_cpu_bucket(
+        self,
+        payload_bytes: bytes,  # Ray auto-derefs ObjectRef → bytes at method boundary
+        load_format: str = "cpu_serialize",
+        flush_cache: bool = False,
+        weight_version: str | None = None,
+        cpu_serialize_local_ranks: list | None = None,
+    ) -> None:
+        """Load weights from CPU bucket via tmpfs file path (cpu_serialize colocate path, M11.1).
+
+        Ray auto-dereferences the top-level ObjectRef passed by the sender:
+        this wrapper receives bytes, not an ObjectRef. Writing to /dev/shm and
+        passing the path to SGLang avoids HTTP body size limits for GB-scale buckets.
+        """
+        import os
+        import uuid
+
+        uid = uuid.uuid4().hex
+        path = f"/dev/shm/miles_cpu_bucket_{uid}.pt"
+        try:
+            with open(path, "wb") as f:
+                f.write(payload_bytes)
+            payload = {
+                "payload_path": path,
+                "load_format": load_format,
+                "flush_cache": flush_cache,
+                "cpu_serialize_local_ranks": cpu_serialize_local_ranks,
+            }
+            if weight_version is not None:
+                payload["weight_version"] = weight_version
+            return self._make_request("update_weights_from_cpu_bucket", payload)
+        finally:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
     def finalize_weight_update(self) -> None:
         """Run post-load weight processing after all buckets have been loaded (Phase C).
 

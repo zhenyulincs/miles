@@ -142,6 +142,31 @@ class RayTrainGroup:
     async def set_rollout_manager(self, rollout_manager):
         await self._broadcast("set_rollout_manager", rollout_manager)
 
+    # -------------------------------------------------------------------------
+    # F4: CPU bucket cache fan-out methods (RLix partial overlap)
+    # -------------------------------------------------------------------------
+
+    async def build_cpu_bucket_cache(self, step: int) -> None:
+        """Fan-out build_cpu_bucket_cache to all Megatron workers.
+
+        All ranks participate in collective gather; only the cache owner stores.
+        Must be called after init() (model loaded) and before offload().
+        """
+        await self._broadcast("build_cpu_bucket_cache", step)
+
+    async def collect_cache_owner_roles(self) -> list:
+        """Collect (global_rank, is_owner, actor_handle) from all workers.
+
+        Called during init bootstrap Step 6.5.
+        Returns list so the caller can find the single cache owner actor handle.
+        """
+        refs = [actor.report_cache_owner_role.remote() for actor in self._actor_handles]
+        results = await asyncio.gather(*refs)
+        return [
+            (rank, is_owner, handle)
+            for (rank, is_owner), handle in zip(results, self._actor_handles)
+        ]
+
     async def _broadcast(self, method_name: str, *args, **kwargs) -> list:
         refs = [getattr(actor, method_name).remote(*args, **kwargs) for actor in self._actor_handles]
         return await asyncio.gather(*refs)

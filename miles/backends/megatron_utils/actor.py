@@ -221,6 +221,177 @@ class MegatronTrainRayActor(TrainRayActor):
         reload_process_groups()
         print_memory("after wake_up model")
 
+    # -------------------------------------------------------------------------
+    # F4: CPU bucket cache — sender-side API (RLix partial overlap)
+    # -------------------------------------------------------------------------
+
+    def _rlix_is_cache_owner(self) -> bool:
+        """Return True iff this rank is the unique CPU cache owner (pp0+dp0+tp0+cp0).
+
+        Uses the same criterion as UpdateWeightFromTensor._is_distributed_src_rank:
+          intra_dp_cp.rank == 0 AND tp_rank == 0 AND pp_rank == 0.
+        """
+        from miles.backends.megatron_utils.parallel import get_parallel_state
+        import megatron.core.parallel_state as mpu
+
+        ps = get_parallel_state()
+        return (
+            ps.intra_dp_cp.rank == 0
+            and mpu.get_tensor_model_parallel_rank() == 0
+            and mpu.get_pipeline_model_parallel_rank() == 0
+        )
+
+    def build_cpu_bucket_cache(self, step: int) -> None:
+        """Build CPU bucket cache from current model weights (F4).
+
+        All TP/PP/CP/EP ranks participate in the HF gather collective.
+        Only the cache owner (pp0+dp0+tp0+cp0) stores the result.
+        Other ranks drain the iterator to advance the collective without storing.
+
+        Called by RayTrainGroup.build_cpu_bucket_cache() fan-out after model
+        is loaded on GPU (after onload()) and before offload().
+        """
+        from .update_weight.cpu_bucket_cache import get_cache
+        from .update_weight.common import named_params_and_buffers
+
+        bucket_size_bytes = int(
+            getattr(self.args, "miles_model_update_bucket_size_mb", 512) * 1024 * 1024
+        )
+        is_owner = self._rlix_is_cache_owner()
+        cache = get_cache()
+
+        # Gather HF-format weights via the iterator (all ranks participate in collective).
+        all_hf_tensors = []
+        for hf_named_tensors in self._hf_weight_iterator.get_hf_weight_chunks(
+            named_params_and_buffers(self.args, self.model, convert_to_global_name=False),
+            weight_type="base",
+        ):
+            if is_owner:
+                all_hf_tensors.extend(hf_named_tensors)
+            # Non-owner ranks: consume the chunk to advance the collective, discard.
+
+        if is_owner:
+            cache.build(all_hf_tensors, step=step, bucket_size_bytes=bucket_size_bytes)
+            logger.info(
+                "[MegatronTrainRayActor] build_cpu_bucket_cache step=%d buckets=%d",
+                step, cache.get_bucket_count(),
+            )
+
+    def report_cache_owner_role(self) -> tuple:
+        """Return (global_rank, is_cache_owner) for cache owner discovery.
+
+        Called by RayTrainGroup.collect_cache_owner_roles() during init bootstrap
+        Step 6.5. MilesModelUpdateService uses the owner handle for all sender RPCs.
+        """
+        import torch.distributed as dist
+        global_rank = dist.get_rank() if dist.is_initialized() else 0
+        return (global_rank, self._rlix_is_cache_owner())
+
+    def get_bucket_count(self) -> int:
+        """Return number of buckets in current cache (cache owner only)."""
+        from .update_weight.cpu_bucket_cache import get_cache
+        if not self._rlix_is_cache_owner():
+            raise RuntimeError("get_bucket_count() called on non-cache-owner rank")
+        return get_cache().get_bucket_count()
+
+    def serialize_bucket_to_objref(self, bucket_idx: int):
+        """Serialize bucket to Ray ObjectRef[bytes] (cpu_serialize colocate path, M11.1).
+
+        Holds _cache_lock while serializing to prevent concurrent build replacing the slot.
+        Returns a Ray ObjectRef — Ray auto-derefs at the method boundary so the engine
+        wrapper receives bytes, not an ObjectRef.
+        """
+        import ray as _ray
+        from .update_weight.cpu_bucket_cache import get_cache
+        cache = get_cache()
+        with cache._cache_lock:
+            payload_bytes = cache.serialize_bucket_to_bytes(bucket_idx)
+        return _ray.put(payload_bytes)
+
+    def setup_collective_group(
+        self,
+        group_name: str,
+        nccl_engine_handles: list,
+        engine_gpu_counts: list,
+    ) -> None:
+        """Initialize a NCCL weight-update group for one sync cycle (non-colocate path).
+
+        Delegates to MILES' existing `connect_rollout_engines_from_distributed` which:
+          1. Calls `engine.init_weights_update_group.remote(...)` on each SGLang engine
+          2. Calls `init_process_group(backend='nccl', ...)` on the Megatron sender side
+        This is the correct cross-process NCCL setup path for Megatron + SGLang.
+
+        Passes actual SGLangEngine actor handles so that `init_weights_update_group` HTTP
+        calls go directly to each engine's SGLang subprocess via Ray RPC.
+        """
+        from .update_weight.update_weight_from_distributed.broadcast import (
+            connect_rollout_engines_from_distributed,
+        )
+
+        if not hasattr(self, "_rlix_nccl_groups"):
+            self._rlix_nccl_groups = {}
+        if not hasattr(self, "_rlix_nccl_engine_handles"):
+            self._rlix_nccl_engine_handles = {}
+
+        group = connect_rollout_engines_from_distributed(
+            self.args,
+            group_name,
+            rollout_engines=nccl_engine_handles,
+            engine_gpu_counts=engine_gpu_counts,
+        )
+        self._rlix_nccl_groups[group_name] = group
+        self._rlix_nccl_engine_handles[group_name] = nccl_engine_handles
+
+    def broadcast_bucket(self, group_name: str, bucket_idx: int, src_rank: int) -> None:
+        """Broadcast bucket from cache owner via NCCL weight-update group (non-colocate path).
+
+        H2D staging is per-bucket to bound peak VRAM to bucket_size_bytes.
+        _cache_lock is held by the caller (MilesModelUpdateService) for the full transport.
+        Staging tensor is freed immediately after broadcast completes.
+        """
+        from .update_weight.cpu_bucket_cache import get_cache
+        import torch.distributed as dist
+
+        cache = get_cache()
+        group = self._rlix_nccl_groups[group_name]
+        staging = cache.get_staging_tensor(bucket_idx)
+        try:
+            dist.broadcast(staging, src=src_rank, group=group)
+            torch.cuda.synchronize()
+        finally:
+            del staging
+
+    def destroy_collective_group(self, group_name: str) -> None:
+        """Destroy NCCL weight-update group using MILES disconnect utility."""
+        from .update_weight.update_weight_from_distributed.broadcast import (
+            disconnect_rollout_engines_from_distributed,
+        )
+
+        if not hasattr(self, "_rlix_nccl_groups"):
+            return
+        group = self._rlix_nccl_groups.pop(group_name, None)
+        engine_handles = getattr(self, "_rlix_nccl_engine_handles", {}).pop(group_name, [])
+        if group is not None:
+            try:
+                disconnect_rollout_engines_from_distributed(
+                    self.args, group_name, group, engine_handles
+                )
+            except Exception:
+                logger.warning("[MegatronTrainRayActor] destroy_collective_group %s failed", group_name)
+
+    def get_cache_ready_step(self) -> int:
+        """Return the version of the current cache (cache owner only)."""
+        from .update_weight.cpu_bucket_cache import get_cache
+        step = get_cache().cache_ready_step
+        if step is None:
+            raise RuntimeError("Cache not yet built; call build_cpu_bucket_cache first.")
+        return step
+
+    def get_bucket_meta(self, bucket_idx: int) -> dict:
+        """Return serializable bucket metadata for NCCL receiver schema."""
+        from .update_weight.cpu_bucket_cache import get_cache
+        return get_cache().get_bucket_meta(bucket_idx)
+
     def _switch_model(self, target_tag: str) -> None:
         if target_tag not in self.weights_backuper.backup_tags:
             raise ValueError(f"Cannot switch to unknown model tag: {target_tag}")

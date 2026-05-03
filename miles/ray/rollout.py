@@ -512,6 +512,25 @@ class RolloutManager:
             raise RuntimeError(f"engine_index={engine_index} not in _engines map")
         ray.get(self._engines[engine_index].handle.finalize_weight_update.remote())
 
+    def get_engine_handles(self, engine_indices: list) -> list:
+        """Return SGLangEngine Ray actor handles for the given engine indices.
+
+        Used by MilesModelUpdateService to pass handles to setup_collective_group
+        (which calls init_weights_update_group on each SGLang engine via Ray RPC).
+        """
+        return [self._engines[idx].handle for idx in engine_indices if idx in self._engines]
+
+    def call_engine_method(self, engine_index: int, method_name: str, *args, **kwargs) -> Any:
+        """Call a method on a specific engine by index (used by MilesModelUpdateService).
+
+        Synchronous wrapper: blocks until the remote call returns.
+        Used for cpu_serialize update_weights_from_cpu_bucket and NCCL setup/broadcast.
+        """
+        if engine_index not in self._engines:
+            raise RuntimeError(f"call_engine_method: unknown engine_index={engine_index}")
+        handle = self._engines[engine_index].handle
+        return ray.get(getattr(handle, method_name).remote(*args, **kwargs))
+
     def shutdown_hard(self) -> None:
         """Stop health monitors and kill all engine actors (M4 hard cleanup).
 
