@@ -79,6 +79,22 @@ class GenerateFnOutput:
     samples: Sample | list[Sample]
 
 
+class EnginePreemptedError(Exception):
+    """Raised when turn-level redispatch is exhausted after all engines have been tried.
+
+    Signals a topology/admission/scheduler bug — fail fast rather than silently
+    falling back to group recycle. Caught by fully_async fatal sentinel.
+    """
+
+
+class RLixRouterMetadataError(Exception):
+    """Raised when RLix mode router metadata injection is missing in a /generate response.
+
+    Indicates the router upgrade is incomplete or the response bypassed the router.
+    Not catchable by turn-level retry — must propagate to fatal sentinel.
+    """
+
+
 def call_rollout_fn(fn, *args, evaluation: bool, **kwargs):
     """Legacy rollout function call interface. Used when MILES_EXPERIMENTAL_ROLLOUT_REFACTOR is disabled."""
     output = fn(*args, **kwargs, evaluation=evaluation)

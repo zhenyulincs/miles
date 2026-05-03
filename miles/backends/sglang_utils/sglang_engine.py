@@ -219,8 +219,11 @@ class SGLangEngine(RayActor):
                 assert (
                     self.worker_type == "regular"
                 ), "pd disaggregation is not supported in old router or miles router."
+                # F3: include engine_index (= self.rank for miles router) so the router can
+                # inject miles_engine_index metadata in /generate responses.
                 response = requests.post(
-                    f"http://{self.router_ip}:{self.router_port}/add_worker?url=http://{self.server_host}:{self.server_port}"
+                    f"http://{self.router_ip}:{self.router_port}/add_worker"
+                    f"?url=http://{self.server_host}:{self.server_port}&engine_index={self.rank}"
                 )
             else:
                 payload = {
@@ -539,6 +542,82 @@ class SGLangEngine(RayActor):
         return self._make_request(
             "update_weight_version",
             {"new_version": weight_version},
+        )
+
+    # -------------------------------------------------------------------------
+    # F1: RLix sleep/wake helpers
+    # -------------------------------------------------------------------------
+
+    def finalize_weight_update(self) -> None:
+        """Run post-load weight processing after all buckets have been loaded (Phase C).
+
+        Calls SGLang's /finalize_weight_update admin route (added by cpu_serialize patch).
+        Must be called by the pipeline after all update_weights_from_cpu_bucket /
+        broadcast_parameter calls for a sync cycle complete.
+        """
+        return self._make_request("finalize_weight_update", {})
+
+    def get_server_url(self) -> str:
+        """Return the HTTP URL for this engine's SGLang server."""
+        return f"http://{self.server_host}:{self.server_port}"
+
+    def is_idle(self) -> bool:
+        """Return True iff the engine has no running or waiting requests.
+
+        Uses /v1/loads (not /server_info which lacks num_running_reqs).
+        Raises on HTTP error to fail-fast rather than silently treating a hung
+        server as idle.
+        """
+        resp = requests.get(
+            f"http://{self.server_host}:{self.server_port}/v1/loads",
+            timeout=5.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        # Fail closed: missing or malformed "loads" key is not "idle" — raise to surface the bug.
+        if "loads" not in data:
+            raise RuntimeError(
+                f"is_idle(): /v1/loads response missing 'loads' key on "
+                f"{self.server_host}:{self.server_port}. Response: {data!r}"
+            )
+        return all(slot["num_total_reqs"] == 0 for slot in data["loads"])
+
+    def abort_all_requests(self) -> None:
+        """Abort all in-flight requests on this engine (SGLang /abort_request abort_all)."""
+        resp = requests.post(
+            f"http://{self.server_host}:{self.server_port}/abort_request",
+            json={"abort_all": True},
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+
+    def assert_post_sleep_memory_below_threshold(
+        self, threshold_gb: float | None = None
+    ) -> None:
+        """Assert engine VRAM usage is below threshold after sleep.
+
+        Reads /server_info internal_states memory_usage (GB, 3 categories:
+        weight / kvcache / graph). Threshold default from args if not passed.
+        NCCL communicator buffer residual (~50-200 MB) is acceptable and covered
+        by the threshold default of 1.0 GB.
+        """
+        if threshold_gb is None:
+            threshold_gb = float(getattr(self.args, "miles_post_sleep_vram_threshold_gb", 1.0))
+        resp = requests.get(
+            f"http://{self.server_host}:{self.server_port}/server_info",
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        total_gb = sum(
+            s["memory_usage"].get(k, 0)
+            for s in data.get("internal_states", [])
+            for k in ("weight", "kvcache", "graph")
+        )
+        assert total_gb < threshold_gb, (
+            f"Post-sleep VRAM check failed: {total_gb:.3f} GB >= threshold {threshold_gb} GB "
+            f"on engine {self.server_host}:{self.server_port}. "
+            f"Sleep may not have released GPU memory correctly."
         )
 
     def start_profile(

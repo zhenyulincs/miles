@@ -7,12 +7,26 @@ import time
 
 import aiohttp
 
+from miles.rollout.base_types import EnginePreemptedError, RLixRouterMetadataError
 from miles.rollout.data_source import DataSource
 from miles.rollout.sglang_rollout import GenerateState, generate_and_rm_group
 from miles.utils.async_utils import run
+from miles.utils.rlix_hooks import NoOpRLixHooks, RLixHooks
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
+
+
+class _FatalError:
+    """Sentinel placed in output_queue to signal a non-recoverable pipeline error.
+
+    Not a subclass of Exception so it cannot be accidentally caught by broad
+    try/except Exception handlers in existing code. Detected by isinstance check
+    in generate_rollout_async main loop → raises the original exception.
+    """
+
+    def __init__(self, exc: BaseException):
+        self.exc = exc
 
 
 def group_oldest_weight_version(group: list[Sample]) -> int | None:
@@ -127,11 +141,17 @@ class AsyncRolloutWorker:
                             )
                         )
 
-                        # Add completion callback
+                        # Add completion callback.
+                        # F3: catch RLix fatal errors and route to _FatalError sentinel
+                        # so the main generation loop can raise and crash the pipeline.
+                        # Other exceptions follow existing group recycle behavior.
                         def make_callback(gid):
                             def task_done_callback(done_task):
-                                result = done_task.result()
-                                self.output_queue.put((gid, result))
+                                try:
+                                    result = done_task.result()
+                                    self.output_queue.put((gid, result))
+                                except (EnginePreemptedError, RLixRouterMetadataError) as exc:
+                                    self.output_queue.put((gid, _FatalError(exc)))
 
                             return task_done_callback
 
@@ -186,16 +206,27 @@ class AsyncRolloutWorker:
         return self.output_queue.qsize()
 
 
-async def generate_rollout_async(args, rollout_id: int, data_buffer: DataSource) -> list[list[Sample]]:
+async def generate_rollout_async(
+    args,
+    rollout_id: int,
+    data_buffer: DataSource,
+    rlix_hooks: RLixHooks | None = None,  # F9: injected by RLix driver; None = standalone
+) -> list[list[Sample]]:
     """
-    Simplified asynchronous rollout generation - using global continuous worker
+    Simplified asynchronous rollout generation - using global continuous worker.
+
+    F9: rlix_hooks wraps progress reporting to RLix scheduler. Standalone mode
+    uses NoOpRLixHooks (all methods no-ops). Caller (fully_async_rollout.py's
+    outer loop) must NOT import ProgressReport or RLix types directly.
     """
     assert args.rollout_global_dataset
+
+    rlix_hooks = rlix_hooks or NoOpRLixHooks()
 
     # Get global worker, which will run continuously
     worker = get_global_worker(args, data_buffer)
 
-    # Simplified: directly use rollout_batch_size as target
+    # Simplified: directly use rollout_batch_size as target (unit = group, not trajectory).
     target_data_size = args.rollout_batch_size
 
     data = []
@@ -216,12 +247,35 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer: DataSource)
     last_progress_time = start_time
     no_progress_timeout = 30.0  # Warn if no progress for 30 seconds
 
-    while len(data) < target_data_size:
+    # F9: query current weight version for begin_progress_batch initial_completed.
+    current_weight_version = None
+    if use_staleness_filter:
+        current_weight_version = await _cached_version.get(args)
+    _progress_target_version = current_weight_version if current_weight_version is not None else -1
+
+    # F9: initial_completed = ready groups already in buffer matching target version.
+    initial_completed = sum(
+        1 for g in getattr(worker, "buffer", [])
+        if getattr(g, "is_ready", False) and getattr(g, "target_weight_version", None) == _progress_target_version
+    )
+    rlix_hooks.begin_progress_batch(
+        target_weight_version=_progress_target_version,
+        step_target_groups=target_data_size,
+        initial_completed=initial_completed,
+        mode=None,
+        adapter_id=None,
+    )
+
+    try:
+      while len(data) < target_data_size:
         # Collect completed results
         completed = worker.get_completed_groups()
 
         made_progress = False
         for group_id, group in completed:
+            # F3: detect _FatalError sentinel → raise to crash pipeline.
+            if isinstance(group, _FatalError):
+                raise group.exc
             completed_groups[group_id] = group
             made_progress = True
 
@@ -294,6 +348,11 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer: DataSource)
             # Simplified: directly add samples, no filters used
             data.append(group)
             processed_any = True
+            # F9: bump per-group completion counter (2% bucket gate inside hook).
+            group_version = group_oldest_weight_version(group) if group else None
+            rlix_hooks.bump_completed(
+                target_weight_version=group_version if group_version is not None else _progress_target_version,
+            )
 
         # Check progress
         current_time = time.time()
@@ -308,6 +367,10 @@ async def generate_rollout_async(args, rollout_id: int, data_buffer: DataSource)
         # If no results were processed, brief sleep to avoid busy waiting
         if not processed_any:
             await asyncio.sleep(0.01)
+
+    finally:
+      # F9: always close the progress window, even on exception (prevents stale demand).
+      rlix_hooks.end_progress_batch()
 
     duration = time.time() - start_time
     print(f"Rollout completed in {duration:.2f}s! Global worker queue size: {worker.get_queue_size()}")

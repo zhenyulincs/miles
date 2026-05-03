@@ -60,6 +60,49 @@ def compute_request_payload(
     return payload, None
 
 
+# ---------------------------------------------------------------------------
+# F3: Turn-level snapshot/restore for preempt redispatch
+# ---------------------------------------------------------------------------
+
+def _snapshot_turn_state(sample: Sample) -> dict:
+    """Snapshot the trailing-edge lengths of mutable sample fields.
+
+    Records lengths (not deep copies) so restore is O(increment length),
+    not O(full sample size). Only fields that update_sample_from_response
+    appends to are tracked.
+    """
+    return {
+        "tokens_len": len(sample.tokens) if sample.tokens is not None else 0,
+        "response_len": len(sample.response) if sample.response is not None else 0,
+        "weight_versions_len": len(sample.weight_versions) if hasattr(sample, "weight_versions") and sample.weight_versions is not None else 0,
+        "loss_mask_len": len(sample.loss_mask) if hasattr(sample, "loss_mask") and sample.loss_mask is not None else 0,
+    }
+
+
+def _restore_turn_state(sample: Sample, snapshot: dict) -> None:
+    """Truncate mutable sample fields back to snapshot lengths.
+
+    Only discards the increment added by the preempted turn; turns N-1 and
+    earlier are preserved (commit-point safety invariant: tool_calls/env_step
+    only execute after successful generation, so earlier turns are clean).
+    """
+    tokens_len = snapshot["tokens_len"]
+    if sample.tokens is not None and len(sample.tokens) > tokens_len:
+        sample.tokens = sample.tokens[:tokens_len]
+
+    response_len = snapshot["response_len"]
+    if sample.response is not None and len(sample.response) > response_len:
+        sample.response = sample.response[:response_len]
+
+    wv_len = snapshot["weight_versions_len"]
+    if hasattr(sample, "weight_versions") and sample.weight_versions is not None and len(sample.weight_versions) > wv_len:
+        sample.weight_versions = sample.weight_versions[:wv_len]
+
+    lm_len = snapshot["loss_mask_len"]
+    if hasattr(sample, "loss_mask") and sample.loss_mask is not None and len(sample.loss_mask) > lm_len:
+        sample.loss_mask = sample.loss_mask[:lm_len]
+
+
 async def update_sample_from_response(
     args, sample: Sample, payload: dict, output: dict, update_loss_mask: bool = False
 ):

@@ -4,10 +4,11 @@ import logging
 import multiprocessing
 import os
 import random
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, Literal, Optional, Set
 
 import numpy as np
 import ray
@@ -52,6 +53,29 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# F2: EngineInfo — single source of truth for per-engine lifecycle state
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class EngineInfo:
+    """Per-engine metadata and lifecycle state (F2).
+
+    `state` is the single source of truth for dispatch eligibility:
+      active    — serving requests; can be selected by _routing_lock dispatch
+      disabling — admission closed; in-flight draining / slow ops in progress
+      offloaded — VRAM released; sleeping
+      loading   — wake-up in progress; not yet selectable
+
+    `_preempted_engines` in RolloutManager tracks whether the engine was
+    scheduler-preempted in the current generation cycle (spans multiple state phases).
+    """
+
+    handle: Any                          # SGLangEngine Ray actor handle
+    worker_url: str                      # http://host:port for router admission
+    state: Literal["active", "disabling", "offloaded", "loading"] = "active"
 
 
 # ---------------------------------------------------------------------------
@@ -374,6 +398,22 @@ class RolloutManager:
         self.rollout_engine_lock = Lock.options(num_cpus=1, num_gpus=0).remote()
         self.rollout_id = -1
 
+        # F2: per-engine lifecycle state map (populated by initialize_rlix_engine_map).
+        # Key: engine_index (0..N-1, identity-mapped to scheduler dp_rank in first-build topology).
+        self._engines: Dict[int, EngineInfo] = {}
+        # Routing lock: protects dispatch selection and state transitions (active→disabling/loading).
+        # threading.Lock (not asyncio) — RolloutManager is a sync Ray actor.
+        self._routing_lock = threading.Lock()
+        # Active engine index set (derived cache; source of truth is EngineInfo.state).
+        self._active_engine_indices: Set[int] = set()
+        # Engines preempted in the current generation cycle (set in sleep_partial, cleared in wake_partial).
+        self._preempted_engines: Set[int] = set()
+        # Drain poll interval and timeout (seconds).
+        _DRAIN_POLL_INTERVAL_S = float(os.environ.get("MILES_DRAIN_POLL_INTERVAL_S", "0.5"))
+        _DRAIN_TIMEOUT_S = float(os.environ.get("MILES_DRAIN_TIMEOUT_S", "60.0"))
+        self._drain_poll_interval_s: float = _DRAIN_POLL_INTERVAL_S
+        self._drain_timeout_s: float = _DRAIN_TIMEOUT_S
+
         self._metric_checker = MetricChecker.maybe_create(args)
         self._health_monitors = []
         if not self.args.debug_train_only and self.args.use_fault_tolerance:
@@ -410,6 +450,184 @@ class RolloutManager:
             self._metric_checker.dispose()
         for monitor in self._health_monitors:
             monitor.stop()
+
+    # -------------------------------------------------------------------------
+    # F2: Engine lifecycle (RLix partial overlap)
+    # -------------------------------------------------------------------------
+
+    def initialize_rlix_engine_map(self) -> int:
+        """Build _engines map from existing servers and mark all engines active.
+
+        Called by MilesPipeline.initialize_pipeline() Step 8 after RolloutManager
+        is fully initialized. Must be called before any shrink_engines/expand_engines.
+
+        Returns engine_count for sanity check (Step 9).
+        """
+        # Reset to prevent stale state on repeated calls (idempotent re-init).
+        self._engines = {}
+        self._active_engine_indices = set()
+        self._preempted_engines = set()
+
+        srv = self.server
+        if srv is None:
+            return 0
+
+        for idx, engine in enumerate(srv.engines):
+            if engine is None:
+                continue
+            worker_url = ray.get(engine.get_server_url.remote())
+            self._engines[idx] = EngineInfo(handle=engine, worker_url=worker_url, state="active")
+            self._active_engine_indices.add(idx)
+
+        logger.info(
+            "[RolloutManager] initialize_rlix_engine_map: %d engines registered",
+            len(self._engines),
+        )
+        return len(self._engines)
+
+    def get_engine_count(self) -> int:
+        """Return number of inference engines (node-0 engines across all servers)."""
+        if self.server is None:
+            return 0
+        return len(self.server.engines)
+
+    def set_weight_version(self, version: int, engine_indices: Optional[list] = None) -> None:
+        """Fan-out weight version publish to target engines (F5+6).
+
+        Awaits all engines to confirm version before returning so the pipeline
+        can safely publish _current_weight_version after this returns.
+        """
+        targets = engine_indices if engine_indices is not None else list(self._engines.keys())
+        refs = [
+            self._engines[idx].handle.update_weight_version.remote(str(version))
+            for idx in targets
+            if idx in self._engines
+        ]
+        if refs:
+            ray.get(refs)
+
+    def finalize_engine(self, engine_index: int) -> None:
+        """Call finalize_weight_update on a specific engine (Phase C receiver API)."""
+        if engine_index not in self._engines:
+            raise RuntimeError(f"engine_index={engine_index} not in _engines map")
+        ray.get(self._engines[engine_index].handle.finalize_weight_update.remote())
+
+    def shutdown_hard(self) -> None:
+        """Stop health monitors and kill all engine actors (M4 hard cleanup).
+
+        Does not attempt graceful drain — used during pipeline failure teardown.
+        """
+        for monitor in self._health_monitors:
+            try:
+                monitor.stop()
+            except Exception:
+                pass
+        self._health_monitors = []
+
+        for info in self._engines.values():
+            try:
+                ray.kill(info.handle, no_restart=True)
+            except Exception:
+                pass
+        self._engines = {}
+
+    def _disable_engine_in_router(self, engine_index: int) -> None:
+        """Close admission for an engine by disabling it in the Miles router.
+
+        Raises on failure: if the router is not updated, traffic would continue
+        to reach a sleeping engine — the lifecycle operation must be aborted.
+        """
+        import requests as _req
+        info = self._engines[engine_index]
+        url = f"http://{self.args.sglang_router_ip}:{self.args.sglang_router_port}/disable_worker"
+        resp = _req.post(url, params={"url": info.worker_url}, timeout=10.0)
+        resp.raise_for_status()
+
+    def _enable_engine_in_router(self, engine_index: int) -> None:
+        """Re-open admission for an engine in the Miles router.
+
+        Raises on failure: if the router is not updated, the engine would be
+        marked active in RolloutManager but still not receive traffic — inconsistent state.
+        """
+        import requests as _req
+        info = self._engines[engine_index]
+        url = f"http://{self.args.sglang_router_ip}:{self.args.sglang_router_port}/enable_worker"
+        resp = _req.post(url, params={"url": info.worker_url}, timeout=10.0)
+        resp.raise_for_status()
+
+    def _wait_engine_idle(self, engine_index: int) -> None:
+        """Poll engine until idle or timeout (drain after abort)."""
+        info = self._engines[engine_index]
+        deadline = time.time() + self._drain_timeout_s
+        while time.time() < deadline:
+            try:
+                if ray.get(info.handle.is_idle.remote()):
+                    return
+            except Exception as exc:
+                raise RuntimeError(
+                    f"is_idle() failed for engine_index={engine_index}: {exc}"
+                ) from exc
+            time.sleep(self._drain_poll_interval_s)
+        raise TimeoutError(
+            f"Engine {engine_index} did not drain within {self._drain_timeout_s}s"
+        )
+
+    def sleep_partial(self, engine_indices: list) -> None:
+        """Admission close → abort → drain → sleep (F2).
+
+        Critical section (routing lock) is short: only state transition and
+        set updates. Slow ops (abort/drain/sleep) run outside the lock.
+        """
+        # Short critical section: close admission.
+        with self._routing_lock:
+            for idx in engine_indices:
+                if idx not in self._engines:
+                    raise RuntimeError(f"sleep_partial: unknown engine_index={idx}")
+                if self._engines[idx].state != "active":
+                    raise RuntimeError(
+                        f"sleep_partial: engine {idx} state={self._engines[idx].state!r}, expected 'active'"
+                    )
+                self._engines[idx].state = "disabling"
+            self._active_engine_indices -= set(engine_indices)
+            self._preempted_engines |= set(engine_indices)
+
+        # Slow ops outside lock.
+        for idx in engine_indices:
+            self._disable_engine_in_router(idx)
+            ray.get(self._engines[idx].handle.abort_all_requests.remote())
+            self._wait_engine_idle(idx)
+            ray.get(self._engines[idx].handle.release_memory_occupation.remote(tags=None))
+            ray.get(self._engines[idx].handle.assert_post_sleep_memory_below_threshold.remote())
+            with self._routing_lock:
+                self._engines[idx].state = "offloaded"
+
+        logger.info("[RolloutManager] sleep_partial complete: engines=%s", engine_indices)
+
+    def wake_partial(self, engine_indices: list) -> None:
+        """Wake engines and re-open router admission (F2)."""
+        for idx in engine_indices:
+            with self._routing_lock:
+                self._engines[idx].state = "loading"
+            ray.get(self._engines[idx].handle.resume_memory_occupation.remote(tags=None))
+            self._enable_engine_in_router(idx)
+            with self._routing_lock:
+                self._engines[idx].state = "active"
+                self._active_engine_indices.add(idx)
+                self._preempted_engines.discard(idx)
+
+        logger.info("[RolloutManager] wake_partial complete: engines=%s", engine_indices)
+
+    def shrink_engines(self, engine_indices: list) -> None:
+        """Composite: admission close + abort + drain + offload (ROLL shrink_workers equivalent)."""
+        self.sleep_partial(engine_indices)
+
+    def expand_engines(self, engine_indices: list) -> None:
+        """Composite: wake + admission open (ROLL expand_workers equivalent).
+
+        Weight sync (sync_selected_workers) is called by MilesPipeline._expand_workers
+        AFTER this returns, before routing is activated from coordinator's perspective.
+        """
+        self.wake_partial(engine_indices)
 
     @property
     def server(self) -> RolloutServer | None:

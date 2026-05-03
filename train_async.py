@@ -1,7 +1,24 @@
 import asyncio
+import os
 
 from miles.ray.placement_group import create_placement_groups, create_rollout_manager, create_training_models
 from miles.utils.arguments import parse_args
+
+# F11: fail-fast guard — running train_async.py directly with RLIX_CONTROL_PLANE=rlix
+# is wrong. Use examples/rlix/run_miles_rlix.py instead.
+if os.environ.get("RLIX_CONTROL_PLANE") == "rlix":
+    raise RuntimeError(
+        "RLIX_CONTROL_PLANE=rlix detected in train_async.py. "
+        "Do not run train_async.py directly under RLix scheduler control. "
+        "Use examples/rlix/run_miles_rlix.py instead."
+    )
+
+
+def _check_partial_overlap_topology(args) -> bool:
+    """Return True if args describe a partial overlap topology (train ⊂ infer)."""
+    train = set(range(int(getattr(args, "actor_num_nodes", 1)) * int(getattr(args, "actor_num_gpus_per_node", 1))))
+    infer = set(range(int(getattr(args, "rollout_num_gpus", 0))))
+    return train.issubset(infer) and train != infer and len(infer) > 0
 from miles.utils.async_utils import eager_create_task
 from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import should_run_periodic_action
@@ -75,4 +92,12 @@ async def train(args):
 
 if __name__ == "__main__":
     args = parse_args()
+    # F11: detect partial overlap topology without RLIX_CONTROL_PLANE — would OOM silently.
+    if _check_partial_overlap_topology(args):
+        raise RuntimeError(
+            "Partial overlap topology detected (train_devices ⊂ infer_devices) "
+            "but RLIX_CONTROL_PLANE is not set. Running standalone would cause OOM "
+            "from RolloutManager.update_weights_from_distributed GPU contention. "
+            "Use examples/rlix/run_miles_rlix.py with RLIX_CONTROL_PLANE=rlix instead."
+        )
     asyncio.run(train(args))
